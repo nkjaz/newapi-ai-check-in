@@ -1,7 +1,8 @@
 name: newapi.ai 自动签到
 on:
   schedule:
-    - cron: '0 */8 * * *'
+    # 12:00 Asia/Shanghai = 04:00 UTC
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       accounts:
@@ -21,6 +22,7 @@ on:
 
 jobs:
   checkin:
+    timeout-minutes: 180
     permissions:
       id-token: write
       contents: read
