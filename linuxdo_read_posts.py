@@ -465,6 +465,10 @@ async def main():
     print("🚀 Linux.do read posts script started")
     print(f'🕒 Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
 
+    # 通知开关（默认开启）
+    notify_enabled = os.getenv("ENABLE_NOTIFY", "true").lower() in ("1", "true", "yes", "on")
+    print(f"⚙️ Notification enabled: {notify_enabled}")
+
     # 加载配置了 linux.do 的账号
     accounts = load_linuxdo_accounts()
 
@@ -527,7 +531,7 @@ async def main():
             )
 
     # 发送通知
-    if results:
+    if notify_enabled and results:
         notification_lines = [
             f'🕒 Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
             "",
@@ -556,6 +560,8 @@ async def main():
 
         notify_content = "\n".join(notification_lines)
         notify.push_message("Linux.do Read Posts", notify_content, msg_type="text")
+    elif not notify_enabled:
+        print("ℹ️ Notification disabled by ENABLE_NOTIFY=false")
 
 
 def run_main():

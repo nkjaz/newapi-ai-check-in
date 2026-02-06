@@ -91,6 +91,10 @@ async def main():
 
     print(f"⚙️ Found {len(tokens)} token(s) to process")
 
+    # 通知开关（默认开启）
+    notify_enabled = os.getenv("ENABLE_NOTIFY", "true").lower() in ("1", "true", "yes", "on")
+    print(f"⚙️ Notification enabled: {notify_enabled}")
+
     # 加载签到前 hash
     last_checkin_hash = load_balance_hash(CHECKIN_HASH_FILE)
     if last_checkin_hash:
@@ -171,7 +175,7 @@ async def main():
         print("ℹ️ No check-in info changes detected, skipping notification")
 
     # 构建通知内容
-    if need_notify and notification_content:
+    if notify_enabled and need_notify and notification_content:
         # 构建通知内容
         summary = [
             "-------------------------------",
@@ -201,6 +205,8 @@ async def main():
         else:
             notify.push_message("996 hub Check-in Alert", notify_content, msg_type="text")
             print("🔔 Alert notification sent")
+    elif not notify_enabled:
+        print("ℹ️ Notification disabled by ENABLE_NOTIFY=false")
 
     # 保存当前签到 hash
     if current_checkin_hash:
