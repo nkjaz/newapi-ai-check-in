@@ -16,6 +16,7 @@ from utils.storage_state import ensure_storage_state_from_env
 
 STORAGE_STATE_ENV_NAME = "STORATE_STATES_LINUXDO"
 APPROVE_BUTTON_SELECTOR = 'a[href^="/oauth2/approve"]'
+LINUXDO_CHALLENGE_SETTLE_MS = 20000
 
 
 def is_logged_in_linuxdo_url(current_url: str, provider_origin: str, has_allow_button: bool = False) -> bool:
@@ -136,6 +137,8 @@ async def complete_linuxdo_oauth_authorization(
     challenge_detected = False
     approve_clicked = False
     redirect_wait_logged = False
+    last_challenge_solved_at = 0.0
+    challenge_settle_logged = False
 
     while time.monotonic() < deadline:
         current_url = page.url
@@ -164,8 +167,20 @@ async def complete_linuxdo_oauth_authorization(
             print(f"ℹ️ {account_name}: Waiting for OAuth callback to: {redirect_pattern}")
             redirect_wait_logged = True
 
+        if challenge_detected and last_challenge_solved_at and is_linuxdo_sso_provider_url(current_url):
+            elapsed_ms = (time.monotonic() - last_challenge_solved_at) * 1000
+            if elapsed_ms < LINUXDO_CHALLENGE_SETTLE_MS:
+                if not challenge_settle_logged:
+                    print(f"ℹ️ {account_name}: Challenge solved, waiting for Linux.do SSO handoff...")
+                    challenge_settle_logged = True
+                await page.wait_for_timeout(3000)
+                continue
+            challenge_settle_logged = False
+
         if await solve_linuxdo_challenge_if_present(page, solver, account_name):
             challenge_detected = True
+            last_challenge_solved_at = time.monotonic()
+            challenge_settle_logged = False
             continue
 
         await page.wait_for_timeout(1500)

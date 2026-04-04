@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from pathlib import Path
 
@@ -5,9 +6,11 @@ from pathlib import Path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
+import sign_in_with_linuxdo as linuxdo_module
 from playwright_captcha import CaptchaType
 
 from sign_in_with_linuxdo import (
+    complete_linuxdo_oauth_authorization,
     detect_linuxdo_challenge_type,
     is_linuxdo_oauth_callback_url,
     is_linuxdo_sso_provider_url,
@@ -98,3 +101,50 @@ def test_detect_linuxdo_challenge_type_falls_back_for_sso_provider_page():
         )
         == CaptchaType.CLOUDFLARE_TURNSTILE
     )
+
+
+def test_complete_linuxdo_oauth_authorization_waits_for_sso_handoff(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.url = "https://linux.do/session/sso_provider?sig=abc&sso=xyz"
+            self.wait_calls = []
+
+        async def query_selector(self, selector):
+            return None
+
+        async def wait_for_timeout(self, timeout_ms):
+            self.wait_calls.append(timeout_ms)
+            self.url = "https://anyrouter.top/oauth/callback?code=123"
+
+    page = FakePage()
+    solve_calls = []
+    monotonic_values = iter([float(i) for i in range(10)])
+
+    class FakeTime:
+        @staticmethod
+        def monotonic():
+            return next(monotonic_values)
+
+    async def fake_solve(page, solver, account_name):
+        solve_calls.append((page.url, account_name))
+        return len(solve_calls) == 1
+
+    monkeypatch.setattr(linuxdo_module, "time", FakeTime())
+    monkeypatch.setattr(linuxdo_module, "solve_linuxdo_challenge_if_present", fake_solve)
+
+    success, challenge_seen = asyncio.run(
+        complete_linuxdo_oauth_authorization(
+            page,
+            solver=object(),
+            account_name="test@example.com",
+            provider_origin="https://anyrouter.top",
+            redirect_pattern="https://anyrouter.top/oauth/**",
+        )
+    )
+
+    assert success is True
+    assert challenge_seen is True
+    assert solve_calls == [
+        ("https://linux.do/session/sso_provider?sig=abc&sso=xyz", "test@example.com"),
+    ]
+    assert page.wait_calls == [3000]
