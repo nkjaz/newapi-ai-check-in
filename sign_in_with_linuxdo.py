@@ -49,6 +49,11 @@ def is_linuxdo_oauth_callback_url(current_url: str, provider_origin: str) -> boo
     return "code=" in current_url
 
 
+def is_linuxdo_sso_provider_url(current_url: str) -> bool:
+    """判断当前 URL 是否停留在 Linux.do 的 SSO 中转页。"""
+    return bool(current_url) and current_url.startswith("https://linux.do/session/sso_provider")
+
+
 def detect_linuxdo_challenge_type(
     current_url: str,
     page_title: str,
@@ -74,6 +79,10 @@ def detect_linuxdo_challenge_type(
         "验证成功。正在等待 linux.do 响应",
     )
     if not any(marker in page_text for marker in challenge_markers):
+        # GitHub Runner 上偶发拿不到挑战页文案，但会一直卡在 sso_provider 中转页。
+        # 这种情况下主动按 Turnstile 分支尝试一次，避免死等回调。
+        if is_linuxdo_sso_provider_url(current_url):
+            return CaptchaType.CLOUDFLARE_TURNSTILE
         return None
 
     turnstile_markers = (

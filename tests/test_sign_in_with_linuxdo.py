@@ -10,6 +10,7 @@ from playwright_captcha import CaptchaType
 from sign_in_with_linuxdo import (
     detect_linuxdo_challenge_type,
     is_linuxdo_oauth_callback_url,
+    is_linuxdo_sso_provider_url,
     is_logged_in_linuxdo_url,
 )
 
@@ -79,4 +80,21 @@ def test_detect_linuxdo_challenge_type_identifies_interstitial_page():
             page_content,
         )
         == CaptchaType.CLOUDFLARE_INTERSTITIAL
+    )
+
+
+def test_is_linuxdo_sso_provider_url_accepts_handoff_page():
+    assert is_linuxdo_sso_provider_url(
+        "https://linux.do/session/sso_provider?sig=abc&sso=xyz",
+    )
+
+
+def test_detect_linuxdo_challenge_type_falls_back_for_sso_provider_page():
+    assert (
+        detect_linuxdo_challenge_type(
+            "https://linux.do/session/sso_provider?sig=abc&sso=xyz",
+            "",
+            "<html><body></body></html>",
+        )
+        == CaptchaType.CLOUDFLARE_TURNSTILE
     )
