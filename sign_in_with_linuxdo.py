@@ -5,6 +5,7 @@
 
 import json
 import os
+import time
 from urllib.parse import urlparse, parse_qs
 from camoufox.async_api import AsyncCamoufox
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
@@ -14,6 +15,7 @@ from utils.get_headers import get_browser_headers, print_browser_headers
 from utils.storage_state import ensure_storage_state_from_env
 
 STORAGE_STATE_ENV_NAME = "STORATE_STATES_LINUXDO"
+APPROVE_BUTTON_SELECTOR = 'a[href^="/oauth2/approve"]'
 
 
 def is_logged_in_linuxdo_url(current_url: str, provider_origin: str, has_allow_button: bool = False) -> bool:
@@ -34,6 +36,132 @@ def is_logged_in_linuxdo_url(current_url: str, provider_origin: str, has_allow_b
         return True
 
     return False
+
+
+def is_linuxdo_oauth_callback_url(current_url: str, provider_origin: str) -> bool:
+    """判断当前 URL 是否已经回调到 provider。"""
+    if not current_url:
+        return False
+
+    if current_url.startswith(provider_origin):
+        return True
+
+    return "code=" in current_url
+
+
+def detect_linuxdo_challenge_type(
+    current_url: str,
+    page_title: str,
+    page_content: str,
+) -> CaptchaType | None:
+    """识别 Linux.do 当前页面是否为 Cloudflare 挑战页。"""
+    page_text = "\n".join(
+        [
+            (current_url or "").lower(),
+            (page_title or "").lower(),
+            (page_content or "").lower(),
+        ]
+    )
+
+    challenge_markers = (
+        "just a moment",
+        "checking your browser",
+        "please wait while we verify",
+        "请稍候",
+        "challenge-platform",
+        "__cf_chl",
+        "challenges.cloudflare.com",
+        "验证成功。正在等待 linux.do 响应",
+    )
+    if not any(marker in page_text for marker in challenge_markers):
+        return None
+
+    turnstile_markers = (
+        "turnstile",
+        "cf-turnstile",
+        "验证成功。正在等待 linux.do 响应",
+    )
+    if any(marker in page_text for marker in turnstile_markers):
+        return CaptchaType.CLOUDFLARE_TURNSTILE
+
+    return CaptchaType.CLOUDFLARE_INTERSTITIAL
+
+
+async def solve_linuxdo_challenge_if_present(page, solver, account_name: str) -> bool:
+    """如果当前页面是 Linux.do 挑战页，则尝试自动处理。"""
+    page_title = await page.title()
+    page_content = await page.content()
+    challenge_type = detect_linuxdo_challenge_type(page.url, page_title, page_content)
+    if challenge_type is None:
+        return False
+
+    print(f"ℹ️ {account_name}: Cloudflare challenge detected on Linux.do, type={challenge_type.value}")
+    candidate_types = [challenge_type]
+    if challenge_type == CaptchaType.CLOUDFLARE_TURNSTILE:
+        candidate_types.append(CaptchaType.CLOUDFLARE_INTERSTITIAL)
+
+    for candidate_type in candidate_types:
+        try:
+            await solver.solve_captcha(captcha_container=page, captcha_type=candidate_type)
+            print(f"✅ {account_name}: Cloudflare challenge auto-solved with {candidate_type.value}")
+            await page.wait_for_timeout(5000)
+            return True
+        except Exception as solve_err:
+            print(f"⚠️ {account_name}: Auto-solve failed with {candidate_type.value}: {solve_err}")
+
+    # 即使自动求解失败，也标记为挑战页，交给后续轮询继续等待页面变化。
+    await page.wait_for_timeout(3000)
+    return True
+
+
+async def complete_linuxdo_oauth_authorization(
+    page,
+    solver,
+    account_name: str,
+    provider_origin: str,
+    redirect_pattern: str,
+    timeout_ms: int = 90000,
+) -> tuple[bool, bool]:
+    """完成 Linux.do OAuth 授权，兼容按钮页、挑战页和直接回调。"""
+    deadline = time.monotonic() + timeout_ms / 1000
+    challenge_detected = False
+    approve_clicked = False
+    redirect_wait_logged = False
+
+    while time.monotonic() < deadline:
+        current_url = page.url
+        if is_linuxdo_oauth_callback_url(current_url, provider_origin):
+            if current_url.startswith(f"{provider_origin}/console/token"):
+                print(
+                    f"ℹ️ {account_name}: Already redirected to /console/token, skipping redirect_pattern wait"
+                )
+            else:
+                print(f"ℹ️ {account_name}: OAuth callback reached: {current_url}")
+            return True, challenge_detected
+
+        allow_btn_ele = await page.query_selector(APPROVE_BUTTON_SELECTOR)
+        if allow_btn_ele:
+            if not approve_clicked:
+                print(f"ℹ️ {account_name}: Waiting for authorization button...")
+                print(f"✅ {account_name}: Approve button found, proceeding to authorization")
+                await allow_btn_ele.click()
+                approve_clicked = True
+                await page.wait_for_timeout(3000)
+            else:
+                await page.wait_for_timeout(1500)
+            continue
+
+        if not redirect_wait_logged:
+            print(f"ℹ️ {account_name}: Waiting for OAuth callback to: {redirect_pattern}")
+            redirect_wait_logged = True
+
+        if await solve_linuxdo_challenge_if_present(page, solver, account_name):
+            challenge_detected = True
+            continue
+
+        await page.wait_for_timeout(1500)
+
+    return False, challenge_detected
 
 
 class LinuxDoSignIn:
@@ -127,6 +255,7 @@ class LinuxDoSignIn:
                 try:
                     # 检查是否已经登录（通过缓存恢复）
                     is_logged_in = False
+                    cloudflare_challenge_detected = False
                     oauth_url = (
                         f"https://connect.linux.do/oauth2/authorize?"
                         f"response_type=code&client_id={client_id}&state={auth_state}"
@@ -142,7 +271,7 @@ class LinuxDoSignIn:
                             await save_page_content_to_file(page, "sign_in_check", self.account_name, prefix="linuxdo")
 
                             # 登录后可能直接跳转回应用页面，也可能停留在 Linux.do 的 SSO 中转页
-                            allow_btn = await page.query_selector('a[href^="/oauth2/approve"]')
+                            allow_btn = await page.query_selector(APPROVE_BUTTON_SELECTOR)
                             if is_logged_in_linuxdo_url(
                                 current_url,
                                 self.provider_config.origin,
@@ -167,20 +296,11 @@ class LinuxDoSignIn:
 
                             await page.goto("https://linux.do/login", wait_until="domcontentloaded")
 
-                            # 检查是否在 Cloudflare 验证页面
-                            page_title = await page.title()
-                            page_content = await page.content()
-
-                            if "Just a moment" in page_title or "Checking your browser" in page_content:
-                                print(f"ℹ️ {self.account_name}: Cloudflare challenge detected, auto-solving...")
-                                try:
-                                    await solver.solve_captcha(
-                                        captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL
-                                    )
-                                    print(f"✅ {self.account_name}: Cloudflare challenge auto-solved")
-                                    await page.wait_for_timeout(10000)
-                                except Exception as solve_err:
-                                    print(f"⚠️ {self.account_name}: Auto-solve failed: {solve_err}")
+                            cloudflare_challenge_detected |= await solve_linuxdo_challenge_if_present(
+                                page,
+                                solver,
+                                self.account_name,
+                            )
 
                             await page.fill("#login-account-name", self.username)
                             await page.wait_for_timeout(2000)
@@ -194,14 +314,11 @@ class LinuxDoSignIn:
                             try:
                                 current_url = page.url
                                 print(f"ℹ️ {self.account_name}: Current page url is {current_url}")
-                                if "linux.do/challenge" in current_url:
-                                    print(
-                                        f"⚠️ {self.account_name}: Cloudflare challenge detected, "
-                                        "Camoufox should bypass it automatically. Waiting..."
-                                    )
-                                    # 等待 Cloudflare 验证完成
-                                    await page.wait_for_selector('a[href^="/oauth2/approve"]', timeout=60000)
-                                    print(f"✅ {self.account_name}: Cloudflare challenge bypassed successfully")
+                                cloudflare_challenge_detected |= await solve_linuxdo_challenge_if_present(
+                                    page,
+                                    solver,
+                                    self.account_name,
+                                )
 
                             except Exception as e:
                                 print(f"⚠️ {self.account_name}: Possible Cloudflare challenge: {e}")
@@ -226,96 +343,23 @@ class LinuxDoSignIn:
                             await take_screenshot(page, "auth_page_navigation_failed_bypass", self.account_name)
                             return False, {"error": "Linux.do authorization page navigation failed"}, None
 
-                    try:
-                        # 等待授权按钮出现，最多等待30秒
-                        print(f"ℹ️ {self.account_name}: Waiting for authorization button...")
-                        await page.wait_for_selector('a[href^="/oauth2/approve"]', timeout=30000)
-                        allow_btn_ele = await page.query_selector('a[href^="/oauth2/approve"]')
+                    redirect_pattern = self.provider_config.get_linuxdo_auth_redirect_pattern()
+                    authorization_success, challenge_seen = await complete_linuxdo_oauth_authorization(
+                        page,
+                        solver,
+                        self.account_name,
+                        self.provider_config.origin,
+                        redirect_pattern,
+                    )
+                    cloudflare_challenge_detected |= challenge_seen
 
-                        if allow_btn_ele:
-                            print(f"✅ {self.account_name}: Approve button found, proceeding to authorization")
-                            await allow_btn_ele.click()
-
-                            # 在等待重定向之前，先检查是否遇到 Cloudflare 挑战
-                            try:
-                                print(f"ℹ️ {self.account_name}: Checking for Cloudflare challenge after authorization...")
-                                await page.wait_for_timeout(3000)  # 等待页面响应
-
-                                page_title = await page.title()
-                                page_content = await page.content()
-                                current_url = page.url
-
-                                # 检查 URL 中是否包含 Cloudflare 挑战参数或页面内容
-                                if "__cf_chl_rt_tk" in current_url or "Just a moment" in page_title or "Checking your browser" in page_content:
-                                    cloudflare_challenge_detected = True
-                                    print(f"ℹ️ {self.account_name}: Cloudflare challenge detected before redirect, auto-solving...")
-                                    try:
-                                        await solver.solve_captcha(
-                                            captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL
-                                        )
-                                        print(f"✅ {self.account_name}: Cloudflare challenge auto-solved")
-                                        await page.wait_for_timeout(5000)
-                                    except Exception as solve_err:
-                                        print(f"⚠️ {self.account_name}: Auto-solve failed: {solve_err}")
-                                else:
-                                    print(f"ℹ️ {self.account_name}: No Cloudflare challenge detected, proceeding to redirect")
-                                    
-                            except Exception as e:
-                                print(f"⚠️ {self.account_name}: Error checking Cloudflare challenge: {e}")
-                        else:
-                            print(f"❌ {self.account_name}: Approve button not found")
-                            await take_screenshot(page, "approve_button_not_found_bypass", self.account_name)
-                            return False, {"error": "Linux.do allow button not found"}, None
-                    except Exception as e:
+                    if not authorization_success:
                         print(
-                            f"❌ {self.account_name}: Error occurred during authorization: {e}\n"
+                            f"❌ {self.account_name}: Linux.do OAuth callback timeout\n"
                             f"Current page is: {page.url}"
                         )
-                        await take_screenshot(page, "authorization_failed_bypass", self.account_name)
+                        await take_screenshot(page, "linuxdo_authorization_failed", self.account_name)
                         return False, {"error": "Linux.do authorization failed"}, None
-
-                    # 统一处理授权逻辑（无论是否通过缓存登录）
-                    # 标记是否检测到 Cloudflare 验证页面
-                    cloudflare_challenge_detected = False
-
-                    try:                  
-                        # 先检查是否已跳转到 /console/token（Cloudflare 挑战等待期间可能已完成跳转）
-                        console_token_pattern = f"**{self.provider_config.origin}/console/token**"
-                        try:
-                            await page.wait_for_url(console_token_pattern, timeout=3000)
-                            print(f"ℹ️ {self.account_name}: Already redirected to /console/token, skipping redirect_pattern wait")
-                        except Exception:
-                            # 未跳转到 /console/token，使用配置的 redirect_pattern 等待
-                            redirect_pattern = self.provider_config.get_linuxdo_auth_redirect_pattern()
-                            print(f"ℹ️ {self.account_name}: Waiting for redirect to: {redirect_pattern}")
-                            await page.wait_for_url(redirect_pattern, timeout=30000)
-                            await page.wait_for_timeout(5000)
-
-                        # 检查是否在 Cloudflare 验证页面
-                        page_title = await page.title()
-                        page_content = await page.content()
-
-                        if "Just a moment" in page_title or "Checking your browser" in page_content:
-                            cloudflare_challenge_detected = True
-                            print(f"ℹ️ {self.account_name}: Cloudflare challenge detected, auto-solving...")
-                            try:
-                                await solver.solve_captcha(
-                                    captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL
-                                )
-                                print(f"✅ {self.account_name}: Cloudflare challenge auto-solved")
-                                await page.wait_for_timeout(10000)
-                            except Exception as solve_err:
-                                print(f"⚠️ {self.account_name}: Auto-solve failed: {solve_err}")
-                    except Exception as e:
-                        # 检查 URL 中是否包含 code 参数，如果包含则视为正常（OAuth 回调成功）
-                        if "code=" in page.url:
-                            print(f"ℹ️ {self.account_name}: Redirect timeout but OAuth code found in URL, continuing...")
-                        else:
-                            print(
-                                f"❌ {self.account_name}: Error occurred during redirecting: {e}\n"
-                                f"Current page is: {page.url}"
-                            )
-                            await take_screenshot(page, "linuxdo_authorization_failed", self.account_name)
 
                     # 从 localStorage 获取 user 对象并提取 id
                     api_user = None
