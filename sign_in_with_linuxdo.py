@@ -16,6 +16,26 @@ from utils.storage_state import ensure_storage_state_from_env
 STORAGE_STATE_ENV_NAME = "STORATE_STATES_LINUXDO"
 
 
+def is_logged_in_linuxdo_url(current_url: str, provider_origin: str, has_allow_button: bool = False) -> bool:
+    """判断当前 URL 是否表示 Linux.do 缓存登录态仍然有效。"""
+    if not current_url:
+        return False
+
+    if current_url.startswith(provider_origin):
+        return True
+
+    if has_allow_button:
+        return True
+
+    if current_url.startswith("https://linux.do/session/sso_provider"):
+        return True
+
+    if current_url.startswith("https://linux.do/") and "/login" not in current_url and "/challenge" not in current_url:
+        return True
+
+    return False
+
+
 class LinuxDoSignIn:
     """使用 Linux.do 登录授权类"""
 
@@ -117,27 +137,23 @@ class LinuxDoSignIn:
                             print(f"ℹ️ {self.account_name}: Checking login status at {oauth_url}")
                             # 直接访问授权页面检查是否已登录
                             response = await page.goto(oauth_url, wait_until="domcontentloaded")
-                            print(
-                                f"ℹ️ {self.account_name}: redirected to app page {response.url if response else 'N/A'}"
-                            )
+                            current_url = response.url if response else page.url
+                            print(f"ℹ️ {self.account_name}: redirected to app page {current_url}")
                             await save_page_content_to_file(page, "sign_in_check", self.account_name, prefix="linuxdo")
 
-                            # 登录后可能直接跳转回应用页面
-                            if response and response.url.startswith(self.provider_config.origin):
+                            # 登录后可能直接跳转回应用页面，也可能停留在 Linux.do 的 SSO 中转页
+                            allow_btn = await page.query_selector('a[href^="/oauth2/approve"]')
+                            if is_logged_in_linuxdo_url(
+                                current_url,
+                                self.provider_config.origin,
+                                has_allow_button=allow_btn is not None,
+                            ):
                                 is_logged_in = True
                                 print(
                                     f"✅ {self.account_name}: Already logged in via cache, proceeding to authorization"
                                 )
                             else:
-                                # 检查是否出现授权按钮（表示已登录）
-                                allow_btn = await page.query_selector('a[href^="/oauth2/approve"]')
-                                if allow_btn:
-                                    is_logged_in = True
-                                    print(
-                                        f"✅ {self.account_name}: Already logged in via cache, proceeding to authorization"
-                                    )
-                                else:
-                                    print(f"ℹ️ {self.account_name}: Cache session expired, need to login again")
+                                print(f"ℹ️ {self.account_name}: Cache session expired, need to login again")
                         except Exception as e:
                             print(
                                 f"⚠️ {self.account_name}: Failed to check login status: {e}\n"
