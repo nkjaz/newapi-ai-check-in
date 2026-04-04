@@ -138,7 +138,9 @@ async def complete_linuxdo_oauth_authorization(
     approve_clicked = False
     redirect_wait_logged = False
     last_challenge_solved_at = 0.0
+    last_challenge_page_url = ""
     challenge_settle_logged = False
+    challenge_same_page_logged = False
 
     while time.monotonic() < deadline:
         current_url = page.url
@@ -168,19 +170,30 @@ async def complete_linuxdo_oauth_authorization(
             redirect_wait_logged = True
 
         if challenge_detected and last_challenge_solved_at and is_linuxdo_sso_provider_url(current_url):
-            elapsed_ms = (time.monotonic() - last_challenge_solved_at) * 1000
-            if elapsed_ms < LINUXDO_CHALLENGE_SETTLE_MS:
-                if not challenge_settle_logged:
-                    print(f"ℹ️ {account_name}: Challenge solved, waiting for Linux.do SSO handoff...")
-                    challenge_settle_logged = True
+            if current_url == last_challenge_page_url:
+                elapsed_ms = (time.monotonic() - last_challenge_solved_at) * 1000
+                if elapsed_ms < LINUXDO_CHALLENGE_SETTLE_MS:
+                    if not challenge_settle_logged:
+                        print(f"ℹ️ {account_name}: Challenge solved, waiting for Linux.do SSO handoff...")
+                        challenge_settle_logged = True
+                    await page.wait_for_timeout(3000)
+                    continue
+                if not challenge_same_page_logged:
+                    print(
+                        f"ℹ️ {account_name}: Still on the same Linux.do SSO page after challenge solve, waiting for callback..."
+                    )
+                    challenge_same_page_logged = True
                 await page.wait_for_timeout(3000)
                 continue
             challenge_settle_logged = False
+            challenge_same_page_logged = False
 
         if await solve_linuxdo_challenge_if_present(page, solver, account_name):
             challenge_detected = True
             last_challenge_solved_at = time.monotonic()
+            last_challenge_page_url = current_url
             challenge_settle_logged = False
+            challenge_same_page_logged = False
             continue
 
         await page.wait_for_timeout(1500)

@@ -118,7 +118,7 @@ def test_complete_linuxdo_oauth_authorization_waits_for_sso_handoff(monkeypatch)
 
     page = FakePage()
     solve_calls = []
-    monotonic_values = iter([float(i) for i in range(10)])
+    monotonic_values = iter([0.0, 1.0, 2.0, 3.0, 25.0, 26.0])
 
     class FakeTime:
         @staticmethod
